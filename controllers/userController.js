@@ -1,98 +1,46 @@
-import { generateToken } from "../lib/utils.js";
-import User from "../models/User.js";
-import bcrypt from "bcrypt";
-import cloudinary from "../lib/cloudinary.js"
+import { generateToken } from '../lib/utils.js';
+import User from '../models/User.js';
+import bcrypt from 'bcrypt';
+import { imageStorage } from '../lib/imageStorage.js';
+import { requireValue, validateImage } from '../lib/http.js';
 
-// Signup a new user
-export const signup = async (req,res)=> {
-    const { fullName, email, password, bio } = req.body;
-
-    try {
-        if(!fullName || !email || !password || !bio) {
-            return res.json({success: false, message: "Missing Details"})
-
-        }
-        const user = await User.findOne({email});
-        if(user) {
-            return res.json({success: false, message: "Account already exist"})
-        }
-        const salt = await bcrypt.genSalt(10);
-        const hashedPassword = await bcrypt.hash(password, salt);
-        const newUser = await User.create({
-            fullName,email,password: hashedPassword,bio
-        });
-
-        const token = generateToken(newUser._id)
-        res.json({success: true, userData: newUser, token, message: "Account created successfully"})
-    } catch(error) {
-        console.log(error.message);
-        res.json({success: false, message: error.message})
-    }
-}
-
-
-// controller to login a user
-
-export const login = async (req, res) => {
+export const signup = async (req, res) => {
+  const { fullName, password, bio = '' } = req.body;
+  const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  requireValue(typeof fullName === 'string' && fullName.trim().length > 0 && fullName.length <= 80, 'Enter your name (up to 80 characters)');
+  requireValue(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), 'Enter a valid email');
+  requireValue(typeof password === 'string' && password.length >= 6 && Buffer.byteLength(password) <= 72, 'Password must contain at least 6 characters and fit within 72 bytes');
+  requireValue(typeof bio === 'string' && bio.length <= 300, 'Bio must be up to 300 characters');
+  requireValue(!await User.exists({ email }), 'An account with this email already exists', 409);
   try {
-    const { email, password } = req.body;
-
-    // ✅ 1. Find user by email
-    const userData = await User.findOne({ email });
-
-    // ✅ 2. Handle user not found
-    if (!userData) {
-      return res.json({ success: false, message: "User not found. Please sign up first." });
-    }
-
-    // ✅ 3. Compare password
-    const isPasswordCorrect = await bcrypt.compare(password, userData.password);
-    if (!isPasswordCorrect) {
-      return res.json({ success: false, message: "Invalid email or password" });
-    }
-
-    // ✅ 4. Generate JWT token
-    const token = generateToken(userData._id);
-
-    // ✅ 5. Send response
-    res.json({
-      success: true,
-      userData,
-      token,
-      message: "Login successful",
-    });
-
+    const user = await User.create({ fullName: fullName.trim(), email, password: await bcrypt.hash(password, 10), bio });
+    res.status(201).json({ success: true, userData: user, token: generateToken(user._id, user.sessionVersion), message: 'Account created' });
   } catch (error) {
-    console.error("Login error:", error.message);
-    res.json({ success: false, message: error.message });
+    if (error.code === 11000) { error.status = 409; error.message = 'An account with this email already exists'; }
+    throw error;
   }
 };
 
-// controller to check if user is authenticated
+export const login = async (req, res) => {
+  const { password } = req.body;
+  const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  requireValue(email && typeof password === 'string', 'Enter your email and password');
+  const user = await User.findOne({ email }).select('+password');
+  requireValue(user && await bcrypt.compare(password, user.password), 'Invalid email or password', 401);
+  res.json({ success: true, userData: user, token: generateToken(user._id, user.sessionVersion), message: 'Welcome back' });
+};
 
-export const checkAuth = (req, res)=> {
-    res.json ({ success: true, user: req.user});
-}
+export const checkAuth = (req, res) => res.json({ success: true, user: req.user });
 
-// controller to update user profile details
-
-export const updateProfile = async (req, res)=> {
-    try {
-        const { profilePic, bio, fullName } = req.body;
-        const userId = req.user._id;
-        let updatedUser;
-
-        if(!profilePic) {
-            updatedUser = await User.findByIdAndUpdate(userId, {bio, fullName},{new: true});
-        }
-        else{
-            const upload  = await cloudinary.uploader.upload(profilePic);
-            updatedUser = await User.findByIdAndUpdate(userId, {profilePic: upload.secure_url, bio, fullName}, {new: true});
-        }
-        res.json({ success: true, user: updatedUser });
-
-    } catch(error) {
-        console.log(error.message);
-        res.json({success: false, message: error.message})
-    }
-}
+export const updateProfile = async (req, res) => {
+  const { profilePic, bio, fullName } = req.body;
+  requireValue(typeof fullName === 'string' && fullName.trim().length > 0 && fullName.length <= 80, 'Enter your name (up to 80 characters)');
+  requireValue(typeof bio === 'string' && bio.length <= 300, 'Bio must be up to 300 characters');
+  const updates = { fullName: fullName.trim(), bio };
+  if (profilePic) {
+    validateImage(profilePic);
+    updates.profilePic = (await imageStorage.upload(profilePic)).secure_url;
+  }
+  const user = await User.findByIdAndUpdate(req.user._id, updates, { new: true, runValidators: true });
+  res.json({ success: true, user });
+};

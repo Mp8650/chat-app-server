@@ -1,103 +1,120 @@
-import Message from "../models/message.js";
-import User from "../models/User.js";
-import cloudinary from "../lib/cloudinary.js";
-import { io , userSocketMap} from "../server.js";
+import Message from '../models/message.js';
+import User from '../models/User.js';
+import { imageStorage } from '../lib/imageStorage.js';
+import { emitToParticipants } from '../lib/realtime.js';
+import { requireValue, validateId, validateImage } from '../lib/http.js';
+import { liveMessages, replyPopulation, markMessagesSeen } from '../lib/disappearing.js';
+import { getConversationSettings } from './conversationController.js';
 
+const conversation = (me, peer) => ({ $or: [{ senderId: me, receiverId: peer }, { senderId: peer, receiverId: me }] });
 
-// Get all users except the logged in user
-export const getUserForSidebar = async (req, res)=> {
-    try {
-        const userId = req.user._id;
-        const filteredUsers = await User.find({_id: {$ne: userId}}).select("-password");
+export const getUserForSidebar = async (req, res) => {
+  const me = req.user._id;
+  const [users, counts, latest] = await Promise.all([
+    User.find({ _id: { $ne: me } }).select('fullName profilePic bio').lean(),
+    Message.aggregate([{ $match: { receiverId: me, seen: false, ...liveMessages() } }, { $group: { _id: '$senderId', count: { $sum: 1 } } }]),
+    Message.aggregate([
+      { $match: { $and: [{ $or: [{ senderId: me }, { receiverId: me }] }, liveMessages()] } },
+      { $sort: { _id: -1 } },
+      { $group: { _id: { $cond: [{ $eq: ['$senderId', me] }, '$receiverId', '$senderId'] }, message: { $first: '$$ROOT' } } },
+      { $project: { 'message.imagePublicId': 0 } },
+    ]),
+  ]);
+  const previews = Object.fromEntries(latest.map(item => [String(item._id), item.message]));
+  res.json({ success: true, users: users.map(user => ({ ...user, lastMessage: previews[String(user._id)] || null })), unseenMessages: Object.fromEntries(counts.map(item => [String(item._id), item.count])) });
+};
 
-        // count number of message not seen
-        const unseenMessages = {}
-        const promises = filteredUsers.map(async (user)=> {
-            const messages = await Message.find({senderId : user._id, receiverId: userId, seen: false})
-            if(messages.length > 0) {
-                unseenMessages[user._id] = messages.length;
+export const getMessages = async (req, res) => {
+  const peer = validateId(req.params.id);
+  requireValue(await User.exists({ _id: peer }), 'User not found', 404);
+  const query = { $and: [conversation(req.user._id, peer), liveMessages()] };
+  if (req.query.before) query._id = { $lt: validateId(req.query.before) };
+  const results = await Message.find(query).sort({ _id: -1 }).limit(51).populate(replyPopulation());
+  const hasMore = results.length > 50;
+  const messages = results.slice(0, 50).reverse();
+  const unread = req.query.read === 'true' ? messages.filter(message => String(message.receiverId) === String(req.user._id) && !message.seen) : [];
+  if (unread.length) {
+    const records = await markMessagesSeen(req.user._id, peer, unread.map(message => message._id));
+    const byId = new Map(records.map(record => [record._id, record]));
+    unread.forEach(message => {
+      const record = byId.get(String(message._id));
+      if (record) { message.seen = true; message.seenAt = record.seenAt; message.expiresAt = record.expiresAt; }
+    });
+  }
+  res.json({ success: true, messages, hasMore, settings: await getConversationSettings(req.user._id, peer) });
+};
 
-            }
-        })
-        await Promise.all(promises);
-        res.json({success: true, users: filteredUsers, unseenMessages})
-    } catch(error) {
-        console.log(error.message);
-        res.json({success: false, message: error.message})
+export const markMessageAsSeen = async (req, res) => {
+  const message = await Message.findOne({ _id: validateId(req.params.id), receiverId: req.user._id, ...liveMessages() }).select('_id senderId');
+  requireValue(message, 'Message not found', 404);
+  await markMessagesSeen(req.user._id, message.senderId, [message._id]);
+  res.json({ success: true });
+};
 
-    }
-}
+export const sendMessage = async (req, res) => {
+  const receiverId = validateId(req.params.id);
+  requireValue(String(req.user._id) !== receiverId, 'Choose another person to message');
+  requireValue(await User.exists({ _id: receiverId }), 'User not found', 404);
+  const { image, replyTo } = req.body;
+  const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
+  requireValue(text.length <= 4000 && (text || image), 'Send text (up to 4000 characters) or an image');
+  if (replyTo) {
+    validateId(replyTo);
+    requireValue(await Message.exists({ _id: replyTo, $and: [conversation(req.user._id, receiverId), liveMessages()], kind: { $ne: 'system' }, isUnsent: { $ne: true } }), 'Reply message is unavailable', 404);
+  }
+  let imageUrl = '';
+  let imagePublicId;
+  if (image) {
+    validateImage(image);
+    const upload = await imageStorage.upload(image);
+    imageUrl = upload.secure_url;
+    imagePublicId = upload.public_id;
+  }
+  const settings = await getConversationSettings(req.user._id, receiverId);
+  const message = await Message.create({ senderId: req.user._id, receiverId, text, image: imageUrl, imagePublicId, replyTo: replyTo || null, disappearMode: settings.mode });
+  await message.populate(replyPopulation());
+  emitToParticipants(message, 'newMessage');
+  res.status(201).json({ success: true, newMessage: message });
+};
 
+export const editMessage = async (req, res) => {
+  const message = await Message.findOne({ _id: validateId(req.params.id), senderId: req.user._id, kind: { $ne: 'system' }, ...liveMessages() });
+  requireValue(message && !message.isUnsent, 'Message not found', 404);
+  requireValue(Date.now() - message.createdAt.getTime() <= 15 * 60 * 1000, 'Messages can be edited for 15 minutes after sending');
+  const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
+  requireValue(text && text.length <= 4000, 'Enter text (up to 4000 characters)');
+  message.text = text;
+  message.editedAt = new Date();
+  await message.save();
+  await message.populate(replyPopulation());
+  emitToParticipants(message, 'messageUpdated');
+  res.json({ success: true, message });
+};
 
-// get all messages for selected user
+export const unsendMessage = async (req, res) => {
+  const message = await Message.findOne({ _id: validateId(req.params.id), senderId: req.user._id, kind: { $ne: 'system' }, ...liveMessages() });
+  requireValue(message, 'Message not found', 404);
+  message.text = '';
+  message.image = '';
+  message.reactions = [];
+  message.isUnsent = true;
+  message.editedAt = null;
+  await message.save();
+  await message.populate(replyPopulation());
+  emitToParticipants(message, 'messageUpdated');
+  res.json({ success: true, message });
+};
 
-export const getMessages = async (req, res)=> {
-    try {
-        const {id: selectedUserId } = req.params;
-        const myId = req.user._id;
-        const messages = await Message.find({
-            $or: [
-                {senderId: myId, receiverId: selectedUserId},
-                {senderId: selectedUserId, receiverId: myId},
-            ]
-        })
-        await Message.updateMany({senderId: selectedUserId, receiverId: myId},
-            {seen: true}
-        );
-        res.json({success: true, messages})
-        
-    } catch (error) {
-        console.log(error.message);
-        res.json({success: false, message: error.message})
-    }
-}
-// api to mark message as seen using message id
-
-export const markMessageAsSeen = async (req, res)=> {
-    try {
-        const {id } = req.params;
-        await Message.findByIdAndUpdate(id, {seen: true})
-        res.json({success: true})
-    } catch(error) {
-        console.log(error.message);
-        res.json({success:false, message : error.message})
-    }
-}
-
-
-// send message to selected user
-export const sendMessage = async (req,res)=> {
-    try {
-        const { text, image }= req.body;
-        const receiverId = req.params.id;
-        const senderId = req.user._id;
-
-        let imageUrl;
-    
-        if(image) {
-            const uploadResponse = await cloudinary.uploader.upload(image)
-            imageUrl = uploadResponse.secure_url;
-
-        }
-
-        const newMessage = await Message.create({
-            senderId,
-            receiverId,
-            text,
-            image: imageUrl
-
-        })
-        
-        // Emit the new message to the receiver's socket
-        const receiverSocketId = userSocketMap[receiverId];
-        if (receiverSocketId){
-            io.to(receiverSocketId).emit("newMessage", newMessage)
-        }
-        
-        res.json({success: true, newMessage});
-
-    } catch(error) {
-        console.log(error.message);
-        res.json({success: true, message: error.message})
-    }
-}
+export const reactToMessage = async (req, res) => {
+  const { emoji } = req.body;
+  requireValue(['❤️', '😂', '😮', '😢', '🔥', '👍'].includes(emoji), 'Choose a supported reaction');
+  const message = await Message.findOne({ _id: validateId(req.params.id), kind: { $ne: 'system' }, $and: [{ $or: [{ senderId: req.user._id }, { receiverId: req.user._id }] }, liveMessages()] });
+  requireValue(message && !message.isUnsent, 'Message not found', 404);
+  const previous = message.reactions.find(item => String(item.userId) === String(req.user._id));
+  message.reactions = message.reactions.filter(item => String(item.userId) !== String(req.user._id));
+  if (previous?.emoji !== emoji) message.reactions.push({ userId: req.user._id, emoji });
+  await message.save();
+  await message.populate(replyPopulation());
+  emitToParticipants(message, 'messageUpdated');
+  res.json({ success: true, message });
+};
