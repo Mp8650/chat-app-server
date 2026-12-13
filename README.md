@@ -26,6 +26,16 @@ Fill in `.env`:
 
 The server fails at startup if the database connection or required authentication configuration is unavailable. Existing users and messages remain compatible; new message fields have defaults. Mongoose creates the new message indexes automatically under its default settings.
 
+## Connections and chat access
+
+Accounts must connect before chatting, including accounts with earlier message history. The inbox lists accepted connections only. Find people searches profile names (literal, case-insensitive, up to 50 results) and returns only public name, avatar, bio, and connection state. Requests appear under Received or Sent; the recipient can accept or decline, and the sender can cancel. Crossed requests do not automatically connect people.
+
+MongoDB's `connections` collection stores one canonical participant pair with `pending`, `accepted`, or `none` status, the requester, timestamps, and a monotonic revision. Atomic transitions and a unique pair index prevent duplicate/crossed requests from bypassing acceptance. Supply the displayed `revision` when accepting, dismissing, or removing to reject stale actions.
+
+Either participant can remove a connection. Both clients close that chat and photo viewer, clear cached history, and refresh requests and online status. History remains in MongoDB and becomes available only after another request is accepted. Disappearing messages keep their original expiry behavior, including seen messages expiring when removal closes their last chat view.
+
+The server checks accepted connections for history, sending (including a second check after image upload), read receipts, edits, unsends, reactions, timer changes, typing, and opening a chat view. These restrictions apply even to direct API/socket calls. Online status is sent only to accepted connections. Local/Cloudinary image URLs retain the existing link-based delivery described below.
+
 ## Password recovery
 
 The login and signup forms have a show/hide password button. **Forgot password?** opens an email form, followed by a page to choose and confirm a new password.
@@ -40,7 +50,7 @@ Public email-mode responses do not identify whether an account exists. Requests 
 
 ## API
 
-All message routes and profile/check routes require the existing `token` header or `Authorization: Bearer <token>`.
+All connection routes, message routes, and profile/check routes require the existing `token` header or `Authorization: Bearer <token>`.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -50,7 +60,12 @@ All message routes and profile/check routes require the existing `token` header 
 | POST | /api/auth/reset-password | Set a password with `{ token, password }` |
 | GET | /api/auth/check | Validate session |
 | PUT | /api/auth/update-profile | Update name/bio, optional data-URL profile picture |
-| GET | /api/messages/users | Registered people, last messages, unread counts |
+| GET | /api/connections/search?q=:name | Search public profiles and connection states |
+| POST | /api/connections/:peerId/request | Send a connection request |
+| POST | /api/connections/:peerId/accept | Recipient accepts a pending request; optional `{ revision }` |
+| DELETE | /api/connections/:peerId/request | Decline incoming or cancel outgoing request; optional `{ revision }` |
+| DELETE | /api/connections/:peerId | Remove an accepted connection; optional `{ revision }` |
+| GET | /api/messages/users | Accepted connections, last messages, unread counts, incoming/outgoing requests and connection states |
 | GET | /api/messages/:peerId | Last 50 messages, ascending order in the response |
 | GET | /api/messages/:peerId?before=:messageId | Earlier page |
 | PUT | /api/messages/mark/:messageId | Mark received message read |
@@ -67,7 +82,7 @@ Text is limited to 4000 characters. Uploads must be base64 PNG/JPEG/WebP/GIF ima
 
 Local image URLs use `/uploads/<random filename>`. MongoDB stores the URL and an internal storage ID; image bytes are stored on disk. The client resolves these paths against `VITE_BACKEND_URL`. Static image responses use `nosniff` and `no-store`; anyone with a complete image URL can view it, as with the previous Cloudinary delivery. Keep the server's uploads directory; removing it breaks stored photo links. Multiple server instances require shared media storage or Cloudinary.
 
-Responses use `success` plus appropriate HTTP status codes: 400 validation, 401 authentication, 404 unavailable message/user, 409 conflict, and 500 internal failure. Concurrent message mutations use Mongoose optimistic concurrency; retry on a 409.
+Responses use `success` plus appropriate HTTP status codes: 400 validation, 401 authentication, 403 connection required, 404 unavailable message/user, 409 conflict, and 500 internal failure. Concurrent message mutations use Mongoose optimistic concurrency; retry on a 409.
 
 ## Disappearing message storage and cleanup
 
@@ -89,7 +104,8 @@ Connect with `io(serverUrl, { auth: { token } })`. Query-string user IDs are not
 
 Server events:
 
-- `getOnlineUsers`: array of user IDs; users remain online until their last connection closes.
+- `getOnlineUsers`: array of online accepted connection IDs; users remain online until their last socket closes.
+- `connectionChanged`: `{ peerId, connection: { status: 'none' / 'incoming' / 'outgoing' / 'accepted', revision } }`, sent to both participants and all their tabs. Refetch the inbox and ignore snapshots older than the cached revision.
 - `newMessage`: populated message, sent to both participants and all their tabs.
 - `messageUpdated`: edited, unsent, or reacted message.
 - `messagesSeen`: `{ readerId, peerId, messageIds, messages: [{ _id, seenAt, expiresAt }] }`.
@@ -113,6 +129,8 @@ Tests use the local MongoDB service at `mongodb://127.0.0.1:27017`. Set `TEST_MO
 Each run generates its own `quickchat_test_<random UUID>` database, creates synthetic accounts/messages, and drops only that exact database during cleanup. Tests never use `MONGODB_DB` or the application database.
 
 Coverage includes password serialization, validation, simulated upload failure, cross-user message authorization, reply scope, edit expiry, reaction toggling, unsend/quote scrubbing, pagination/unread counts, forged socket identities, live updates/read receipts, typing sender identity, and multiple tabs.
+
+Connection tests cover public-profile search, stranger/pending restrictions, recipient-only acceptance, duplicate and crossed requests, cancellation and decline, stale revisions, removal by either participant, every message mutation after removal, retained history after reconnection, live multi-tab updates, private presence and typing, view revocation, and removal during image upload.
 
 Local upload tests use a disposable temporary directory and cover photos over 2 MB, the exact 10 MB limit, malformed/disguised images, profile photos, disk retrieval, disappearing-photo deletion, and traversal rejection. They do not require Cloudinary credentials.
 

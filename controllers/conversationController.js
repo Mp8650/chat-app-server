@@ -4,6 +4,7 @@ import Message from '../models/message.js';
 import { requireValue, validateId } from '../lib/http.js';
 import { emitToUser, emitToParticipants } from '../lib/realtime.js';
 import { expireSeenOnLeave } from '../lib/disappearing.js';
+import { requireConnected } from '../lib/connections.js';
 
 export const getConversationSettings = async (me, peer) => {
   const settings = await Conversation.findOne({ key: conversationKey(me, peer) }).lean();
@@ -16,6 +17,7 @@ export const updateDisappearingMode = async (req, res) => {
   const { mode } = req.body || {};
   requireValue(['off', 'after_seen', '24h', '7d'].includes(mode), 'Choose Off, Once seen, 24 hours or 7 days');
   requireValue(await User.exists({ _id: peer }), 'User not found', 404);
+  await requireConnected(req.user._id, peer);
   const previous = await getConversationSettings(req.user._id, peer);
   if (previous.mode === mode) return res.json({ success: true, settings: previous });
   const key = conversationKey(req.user._id, peer);
