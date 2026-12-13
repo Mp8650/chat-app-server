@@ -6,7 +6,8 @@
   "scripts": {
     "server": "nodemon server.js",
     "start": "node server.js",
-    "test": "node --test tests/messaging.test.js"
+    "db:configure": "node scripts/configure-atlas.mjs",
+    "test": "node --test tests/messaging.test.js tests/startup.test.js"
   },
   "keywords": [],
   "author": "",

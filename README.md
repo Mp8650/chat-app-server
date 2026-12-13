@@ -4,6 +4,8 @@ Express 5, MongoDB/Mongoose, Socket.IO, JWT authentication, and local or Cloudin
 
 ## Setup
 
+For Atlas credentials, run `npm.cmd run db:configure` from this folder after creating a Password/SCRAM database user in Atlas. The command uses the cluster address already in `.env`, prompts for the database username and original unencoded password (hidden), verifies a read-only connection, and saves the correctly encoded URI only after authentication succeeds. Failed logins and cancelled setup leave `.env` unchanged. It also refuses to overwrite editor changes made while setup is running.
+
 Requires Node.js 22.12 or newer and a running MongoDB instance.
 
 ```powershell
